@@ -148,12 +148,31 @@ function conversionStages(chain: ApiProcessingChain, source: ApiStreamFormat | n
   /*
    * Why the resampler ran when the rates match.
    *
-   * Two causes, and they are worth telling apart: a filter in the chain forces the path, or nobody
-   * declared the source format in time — the bypass is decided when the command line is built, so a
-   * format learned afterwards (from ffmpeg's own probe) cannot un-run the resampler. Radio is the second
-   * case, and "ran at the same rate" without the reason reads as a bug in the server.
+   * The engine takes the bypass only when the source's rate, channels and depth are the output's and no
+   * filter is in the way, so each of those is a reason of its own: a filter forces the path; a depth
+   * that changes is converted here, with its dither when it goes down; so is a channel count; a lossy
+   * decode bound for 16 bits is dithered here. Only when nobody declared the source in time is it the
+   * bypass being impossible — the bypass is decided when the command line is built, so a format learned
+   * afterwards (from ffmpeg's own probe) cannot un-run the resampler. Radio is that case. A reason we
+   * cannot see is left out rather than guessed: "undeclared" under a declared 24-bit source read as a
+   * bug in the server.
    */
   const forcedByFilter = Boolean(chain.equalizer || chain.gainDb || chain.delayMs);
+  const depthChanged = source?.bitDepth != null && output?.bitDepth != null && source.bitDepth !== output.bitDepth;
+  const reduced = depthChanged && (output?.bitDepth ?? 0) < (source?.bitDepth ?? 0);
+  const sameRateReason = forcedByFilter
+    ? 'a filter in the chain forced it'
+    : reduced
+      ? 'the depth is reduced here, with dither'
+      : depthChanged
+        ? 'the depth is widened here'
+        : chain.channelsRemapped
+          ? 'the channels are remapped here'
+          : !source
+            ? 'the source was undeclared, so the bypass could not be taken'
+            : source.bitDepth == null && output?.bitDepth === 16
+              ? 'the lossy decode is dithered to 16-bit here'
+              : null;
   stages.push(
     chain.resampled
       ? {
@@ -167,11 +186,7 @@ function conversionStages(chain: ApiProcessingChain, source: ApiStreamFormat | n
           value: rateChanged && source && output ? `${khz(source.sampleRate)} → ${khz(output.sampleRate)}` : 'Ran at the same rate',
           detail: [
             chain.resampler ? `${chain.resampler.name} · precision ${chain.resampler.precision} · cutoff ${chain.resampler.cutoff}` : null,
-            rateChanged
-              ? null
-              : forcedByFilter
-                ? 'a filter in the chain forced it'
-                : 'the source was undeclared, so the bypass could not be taken',
+            rateChanged ? null : sameRateReason,
           ]
             .filter(Boolean)
             .join(' · '),
@@ -188,8 +203,6 @@ function conversionStages(chain: ApiProcessingChain, source: ApiStreamFormat | n
    * directions are not the same thing: 24 → 16 throws information away, 16 → 24 pads and loses nothing,
    * and a row that calls both "requantised" is the kind of alarm people learn to ignore.
    */
-  const depthChanged = source?.bitDepth != null && output?.bitDepth != null && source.bitDepth !== output.bitDepth;
-  const reduced = depthChanged && (output?.bitDepth ?? 0) < (source?.bitDepth ?? 0);
   stages.push(
     depthChanged || chain.requantised
       ? {
